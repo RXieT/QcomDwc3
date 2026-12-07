@@ -27,10 +27,16 @@ In host mode the device stack asks for no power. The xHCI subclass keeps the con
 
 `AppleUSBXDCI` does no cache maintenance. Stream 0x40 uses its own stage 1 SMMU context with an identity map of DRAM in write-back inner shareable 1 GiB blocks. The shared bypass bank leaves this master non-coherent.
 
+## Attribution
+
+- [UniXNU/QcomDwc3](https://github.com/UniXNU/QcomDwc3): upstream SM8550 DWC3 driver (`QcomDwc3Xdci`, `QcomDwc3Xhci`, SMMU identity mapping, PHY/retimer bringup, and UCSI client).
+- [Allenwdk/QcomDwc3](https://github.com/Allenwdk/QcomDwc3): USB host/hub fixes (`QcomDwc3Xhci` secondary interrupter polling for interrupters 1 and 2, doorbell write barrier and MMIO readback flush, `gHost` retention and synchronous `USBCMD.RS`/`USBSTS.HCH` teardown halt, and `GUCTL1`/`GUCTL`/DWC3.1 host errata).
+- [TongHuaQWQ/macOS-ForUke](https://github.com/TongHuaQWQ/macOS-ForUke): `uke` (Xiaomi Pad 7, SM7675) port and refinements for `AppleUSBXHCI` secondary interrupt handling.
+
 ## State
 
 | State | Features |
 | --- | --- |
 | Working | Enumeration as `05ac:12ab` at 10 Gbps on a USB 3 cable and 480 Mbps on a USB 2 cable, re-enumeration, Trust dialog, pairing with a Mac, lockdown sessions and service start |
-| Partial | Host mode: Apple's xHCI stack runs and completes commands; enumerating a peripheral is not verified |
+| Partial | Host mode: Apple's xHCI stack runs and completes commands, with secondary interrupter polling, doorbell flush, clean host halt, and host timing ported (peripheral enumeration on SM8550 pending device verification) |
 | Not tested | Sustained transfers, app installation, the reverse cable orientation on USB 3 |

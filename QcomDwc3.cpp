@@ -18,6 +18,9 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOFilterInterruptEventSource.h>
 extern "C" {
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
 int armcpu_spi_mask(uint32_t, bool);
@@ -42,7 +45,7 @@ constexpr uint64_t kCore = 0x0a600000, kAppleWindow = kCore + 0xc000, kQscratch 
 constexpr uint32_t kCmdDbSize = 0x20000, kIrq = 133 + 32, kSid = 0x40;
 constexpr unsigned kOwnedTcs = 2;   // shared with the microphone rail under the same lock
 struct Region {IOMemoryMap *map; volatile uint32_t *va;};
-Region gGcc, gScratch, gPhy, gTcsrMap;
+Region gGcc, gScratch, gPhy, gTcsrMap, gXhciRegs;
 bool gSuperSpeed;
 void stage(int value) {native_usb_stats[0] = (uint32_t)value;}
 bool mapRegion(Region &r, uint64_t pa, uint64_t bytes) {
@@ -551,7 +554,91 @@ OSDefineMetaClassAndStructors(QcomDwc3Xdci, AppleUSBXDCI)
 // Host mode: Apple's xHCI driver as it is on a PCI controller, with what Linux's dwc3 host glue requires of the core.
 class QcomDwc3Xhci : public AppleUSBXHCI {
     OSDeclareDefaultStructors(QcomDwc3Xhci)
+    OSSharedPtr<IOTimerEventSource> secondaryTimer;
+    OSSharedPtr<IOFilterInterruptEventSource> secondaryIsoSource;
+
+    static bool secondaryIsoFilter(OSObject *owner, IOFilterInterruptEventSource *source) {
+        auto *host = static_cast<QcomDwc3Xhci *>(owner);
+        if (host->isInactive() || !gXhciRegs.va || host->getPowerState() != 3) return false;
+        return host->AppleUSBXHCI::isochronousFilterInterrupt(source);
+    }
+
+    static void secondaryIsoAction(OSObject *owner, IOInterruptEventSource *source, int count) {
+        auto *host = static_cast<QcomDwc3Xhci *>(owner);
+        if (host->isInactive() || !gXhciRegs.va || host->getPowerState() != 3) return;
+        host->AppleUSBXHCI::isochronousInterrupt(source, count);
+    }
+
+    static void secondaryTimerAction(OSObject *owner, IOTimerEventSource *timer) {
+        auto *host = static_cast<QcomDwc3Xhci *>(owner);
+        if (host->isInactive()) return;
+        if (gXhciRegs.va && host->getPowerState() == 3) host->serviceSecondaryInterrupts();
+        timer->setTimeoutMS(4);
+    }
+
+    void serviceSecondaryInterrupts() {
+        const auto *regs = gXhciRegs.va;
+        const uint32_t runtimeOffset = regs[0x18 / 4] & ~31u;
+        const uint32_t count = (regs[1] >> 8) & 0x7ffu;
+        if (runtimeOffset < 0x20 || runtimeOffset > 0x8000 - 0x80 || count < 2)
+            return;
+        const auto *normal = regs + (runtimeOffset + 0x40) / 4;
+        const auto *isochronous = regs + (runtimeOffset + 0x60) / 4;
+        const bool normalReady = (normal[2] & 0xffffu) != 0;
+        const bool isochronousReady = count > 2 && (isochronous[2] & 0xffffu) != 0;
+        // Only the primary ring has a routed IRQ on DWC3. Service the
+        // other rings on the xHCI work-loop thread, like a native IRQ action.
+        if (isochronousReady && secondaryIsoSource) {
+            // The original filter dequeues the isoch ring and publishes f40
+            // completion flags. The action alone observes no work. Give the
+            // filter a real source for its bounded-work reschedule requests.
+            secondaryIsoFilter(this, secondaryIsoSource.get());
+            secondaryIsoAction(this, secondaryIsoSource.get(), 0);
+        }
+        if (normalReady) AppleUSBXHCI::ioInterrupt(nullptr, 0);
+    }
 public:
+    bool start(IOService *provider) override {
+        if (!AppleUSBXHCI::start(provider)) return false;
+        auto *loop = getWorkLoop();
+        secondaryIsoSource = OSSharedPtr<IOFilterInterruptEventSource>(
+            IOFilterInterruptEventSource::filterInterruptEventSource(
+                this, secondaryIsoAction, secondaryIsoFilter, nullptr, 2), OSNoRetain);
+        secondaryTimer = OSSharedPtr<IOTimerEventSource>(IOTimerEventSource::timerEventSource(
+            kIOTimerEventSourceOptionsPriorityWorkLoop, this, secondaryTimerAction), OSNoRetain);
+        if (!loop || !secondaryIsoSource || !secondaryTimer ||
+            loop->addEventSource(secondaryIsoSource.get()) != kIOReturnSuccess ||
+            loop->addEventSource(secondaryTimer.get()) != kIOReturnSuccess) {
+            IOLog("qcom-dwc3: xHCI secondary event sources attach failed\n");
+            if (secondaryTimer) {
+                if (auto *wl = secondaryTimer->getWorkLoop()) wl->removeEventSource(secondaryTimer.get());
+            }
+            if (secondaryIsoSource) {
+                if (auto *wl = secondaryIsoSource->getWorkLoop()) wl->removeEventSource(secondaryIsoSource.get());
+            }
+            secondaryTimer.reset();
+            secondaryIsoSource.reset();
+            AppleUSBXHCI::stop(provider);
+            return false;
+        }
+        secondaryTimer->setTimeoutMS(4);
+        return true;
+    }
+
+    void stop(IOService *provider) override {
+        if (secondaryTimer) {
+            secondaryTimer->disable();
+            secondaryTimer->cancelTimeout();
+            if (auto *loop = secondaryTimer->getWorkLoop()) loop->removeEventSource(secondaryTimer.get());
+            secondaryTimer.reset();
+        }
+        if (secondaryIsoSource) {
+            secondaryIsoSource->disable();
+            if (auto *loop = secondaryIsoSource->getWorkLoop()) loop->removeEventSource(secondaryIsoSource.get());
+            secondaryIsoSource.reset();
+        }
+        AppleUSBXHCI::stop(provider);
+    }
     // Once the ports exist the family leaves the controller's power to them, and an idle port lets it fall to off: a halted controller reports
     // no attach, and what wakes it on Apple's hardware is the Type-C transport's cable report, which this class does not have. The role follows
     // the port manager, so this controller exists only with a peripheral on the cable: kPowerStateOn for as long as it exists.
@@ -568,6 +655,19 @@ public:
         barrier();
         at[0] = (uint32_t)value;
         barrier();
+    }
+    IOReturn ringDoorbell(uint32_t slot, uint32_t target) override {
+        // Mirror the Linux writel ordering at the DWC3 boundary, then flush
+        // the posted doorbell with a read from the same MMIO register.
+        __asm__ volatile("dmb oshst" ::: "memory");
+        const IOReturn result = AppleUSBXHCI::ringDoorbell(slot, target);
+        if (result == kIOReturnSuccess && gXhciRegs.va) {
+            const uint32_t base = gXhciRegs.va[0x14 / 4] & ~3u;
+            const uint32_t slots = gXhciRegs.va[1] & 0xffu;
+            if (slot <= slots && base >= 0x20 && base <= 0x7ffc - slot * 4)
+                (void)gXhciRegs.va[base / 4 + slot];
+        }
+        return result;
     }
 };
 OSDefineMetaClassAndStructors(QcomDwc3Xhci, AppleUSBXHCI)
@@ -612,7 +712,7 @@ enum Role {kRoleNone, kRoleDevice, kRoleHost};
 IOLock *gRoleLock;
 int gRoleWanted, gRoleApplied, gCoreRole = kRoleDevice;
 bool gForceHost;
-Region gGlobals, gXhciRegs;
+Region gGlobals;
 QcomDwc3Nub *gDeviceNub, *gHostNub;
 QcomDwc3Xhci *gHost;
 void wantRole(int role) {
@@ -647,7 +747,7 @@ void forceHostThread(void *seconds, wait_result_t) {
         cableChanged();
     }
 }
-void leaveRole(int role) {
+bool leaveRole(int role) {
     if (role == kRoleDevice) {
         IOService::getResourceService()->removeProperty("AppleUSBCableType");
         // The family stops the bus through XDCI_POWER_OFF; with no description from configd yet the bus was never on and it does not come.
@@ -656,11 +756,26 @@ void leaveRole(int role) {
         for (unsigned i = 0; i < 200 && native_usb_stats[13] == before; ++i) IOSleep(10);
     } else if (role == kRoleHost && gHostNub) {
         // A removed PCI controller's path: the family stops its devices and the controller.
-        gHostNub->terminate(kIOServiceSynchronous);
+        // The family tears down its endpoints before we touch USBCMD.
+        if (!gHostNub->isInactive() && !gHostNub->terminate(kIOServiceSynchronous)) return false;
+        OSSafeReleaseNULL(gHost);
+        if (!gXhciRegs.va) return false;
+        const unsigned capLength = gXhciRegs.va[0] & 0xffu;
+        if (capLength < 0x20 || (capLength & 3u)) return false;
+        volatile uint32_t *op = gXhciRegs.va + capLength / 4;
+        op[0] &= ~1u;
+        barrier();
+        unsigned retries = 200;
+        while (!(op[1] & 1u) && retries--) IOSleep(1);
+        if (!(op[1] & 1u)) {
+            IOLog("qcom-dwc3: xHCI failed to halt cmd=%08x sts=%08x\n", op[0], op[1]);
+            return false;
+        }
         gHostNub->release();
         gHostNub = nullptr; gHost = nullptr;
         QcomDwc3Nub::route(nullptr);
     }
+    return true;
 }
 // __dwc3_set_mode: a core soft reset between the roles, then the port capability.
 void setCoreRole(int role) {
@@ -674,13 +789,27 @@ void setCoreRole(int role) {
     barrier();
     *gctl = (*gctl & ~(3u << 12)) | (role == kRoleHost ? 1u : 2u) << 12;
     barrier();
-    // snps,dis_u2_susphy_quirk, snps,dis_enblslpm_quirk, as in the device reset.
+    // snps,dis_u2_susphy_quirk, snps,dis_enblslpm_quirk, as in the device reset; keep GUSB3PIPECTL.SUSPHY clear on SM8550.
+    const bool host = role == kRoleHost;
+    constexpr uint32_t l1SuspendThreshold = 1u << 8, sparseControl = 1u << 17;
+    constexpr unsigned guctl1 = 0x11c / 4, guctl = 0x12c / 4, guctl3 = 0x60c / 4;
     gGlobals.va[0x200 / 4] = gGlobals.va[0x200 / 4] & ~(1u << 6 | 1u << 8);
     gGlobals.va[0x2c0 / 4] = gGlobals.va[0x2c0 / 4] & ~(1u << 17);
+    gGlobals.va[guctl1] = (gGlobals.va[guctl1] & ~l1SuspendThreshold) | (host ? l1SuspendThreshold : 0u);
+    gGlobals.va[guctl] = (gGlobals.va[guctl] & ~sparseControl) | (host ? sparseControl : 0u);
+    if (host && (gGlobals.va[0x120 / 4] >> 16) == 0x3331) {
+        constexpr uint32_t revision170a = 0x3137302a;
+        const uint32_t revision = gGlobals.va[0x1a0 / 4];
+        if (revision >= revision170a && revision != 0xffffffffu) {
+            // DWC3.1 host errata (EL_23 and STAR 9001346572).
+            gGlobals.va[guctl1] = (gGlobals.va[guctl1] & ~(7u << 21)) | (1u << 21);
+            gGlobals.va[guctl3] |= 1u << 16;
+        }
+    }
     barrier();
     gCoreRole = role;
     gDeviceStackAllowed = role == kRoleDevice;
-    repeater(false, role == kRoleHost);
+    repeater(false, host);
 }
 // qmp_combo_typec_switch_set and ps5169: the lanes follow the plug. The GPIO means something once a cable is in.
 void followOrientation() {
@@ -711,7 +840,10 @@ void enterHost() {
             if (host && host->init() && host->attach(nub)) {
                 done = host->start(nub);
                 if (!done) host->detach(nub);
-                else gHost = host;
+                else {
+                    gHost = host;
+                    gHost->retain();
+                }
             }
             OSSafeReleaseNULL(host);
         }
@@ -736,7 +868,7 @@ void enterRole(int role) {
     }
 }
 void hostStats() {
-    if (gCoreRole != kRoleHost) return;
+    if (gCoreRole != kRoleHost || !gHost || !gXhciRegs.va) return;
     const uint32_t cap = gXhciRegs.va[0];
     const volatile uint32_t *op = gXhciRegs.va + (cap & 0xffu) / 4;
     native_usb_stats[47] = op[0]; native_usb_stats[48] = op[1];
@@ -758,21 +890,28 @@ void hostStats() {
     OSSafeReleaseNULL(devices); OSSafeReleaseNULL(match);
 }
 void roleThread(void *, wait_result_t) {
+    int failedRole = -1;
     for (;;) {
         IOLockLock(gRoleLock);
-        while (gRoleWanted == gRoleApplied) {
+        while (gRoleWanted == gRoleApplied || gRoleWanted == failedRole) {
             if (gRoleApplied != kRoleHost) IOLockSleep(gRoleLock, &gRoleWanted, THREAD_UNINT);
             else {
                 uint64_t deadline;
                 clock_interval_to_deadline(1, kSecondScale, &deadline);
                 IOLockSleepDeadline(gRoleLock, &gRoleWanted, deadline, THREAD_UNINT);
+                IOLockUnlock(gRoleLock);
                 hostStats();
+                IOLockLock(gRoleLock);
             }
         }
         const int role = gRoleWanted;
         IOLockUnlock(gRoleLock);
         if (role == kRoleHost) gDeviceStackAllowed = false;
-        leaveRole(gRoleApplied);
+        if (!leaveRole(gRoleApplied)) {
+            failedRole = role;
+            continue;
+        }
+        failedRole = -1;
         gRoleApplied = kRoleNone;
         enterRole(role);
         gRoleApplied = role;
@@ -879,7 +1018,7 @@ extern "C" void qcom_dwc3_publish(void) {
         unsigned forced = 0;
         PE_parse_boot_argn("usb-host", &forced, sizeof forced);
         gRoleLock = IOLockAlloc();
-        if (!gRoleLock || !mapRegion(gGlobals, kAppleWindow, 0x1000) || !mapRegion(gXhciRegs, kCore, 0x1000) ||
+        if (!gRoleLock || !mapRegion(gGlobals, kAppleWindow, 0x1000) || !mapRegion(gXhciRegs, kCore, 0x8000) ||
             kernel_thread_start(roleThread, nullptr, &thread) != KERN_SUCCESS) {stage(-17); break;}
         thread_deallocate(thread);
         if (forced && kernel_thread_start(forceHostThread, reinterpret_cast<void *>((uintptr_t)forced), &thread) == KERN_SUCCESS) thread_deallocate(thread);
